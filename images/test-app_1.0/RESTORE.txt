@@ -1,0 +1,5 @@
+Image: test-app:1.0
+
+To restore:
+  7z x test-app_1.0.7z.001
+  docker load -i test-app_1.0.tar
