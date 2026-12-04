@@ -10,15 +10,15 @@ on:
           - build
         default: pull
       image:
-        description: "Image name:tag. Pull mode: one or more, space/comma separated (no tag = latest). Build mode: the tag to give it"
+        description: "Pull: one or more images, space/comma separated (no tag = latest). Build: name:tag for the built image (left at default = named after the context folder)"
         required: true
         default: "kubernetesui/dashboard-api:latest"
       output:
         description: "Where to put the result"
         type: choice
         options:
-          - branch        # split into 10 MB 7z parts and push to a new branch
-          - artifact      # upload as a workflow artifact (old behaviour)
+          - branch        # split into 7z parts and push to a new branch
+          - artifact      # upload as a workflow artifact
           - both
         default: branch
       branch:
@@ -29,7 +29,7 @@ on:
         description: "7z part size"
         default: "10m"
       dockerfile:
-        description: "Build only: path to Dockerfile in the repo"
+        description: "Build only: Dockerfile path (from repo root, or relative to the context folder)"
         default: "Dockerfile"
       context:
         description: "Build only: build context folder"
@@ -47,19 +47,57 @@ jobs:
       OUTPUT: ${{ inputs.output }}
       BRANCH_IN: ${{ inputs.branch }}
       VOLUME_SIZE: ${{ inputs.volume_size }}
+      DOCKERFILE_IN: ${{ inputs.dockerfile }}
+      CONTEXT: ${{ inputs.context }}
+      DEFAULT_IMAGE: "kubernetesui/dashboard-api:latest"   # keep in sync with the image input default
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Resolve image list
+      - name: Resolve inputs
         id: list
         run: |
           set -euo pipefail
+
+          # ---- Build mode: find the Dockerfile and check the context ----
+          if [[ "$MODE" == "build" ]]; then
+            if [[ ! -d "$CONTEXT" ]]; then
+              echo "::error::Context folder '$CONTEXT' not found on branch $GITHUB_REF_NAME"; exit 1
+            fi
+            df="$DOCKERFILE_IN"
+            # -f is relative to the repo root, so also try it inside the context folder
+            if [[ ! -f "$df" && -f "$CONTEXT/$df" ]]; then
+              df="$CONTEXT/$df"
+            fi
+            if [[ ! -f "$df" ]]; then
+              echo "::error::Dockerfile '$DOCKERFILE_IN' not found (also tried '$CONTEXT/$DOCKERFILE_IN') on branch $GITHUB_REF_NAME"
+              echo "Dockerfiles found in this branch:"
+              find . -path ./.git -prune -o -type f \( -iname 'Dockerfile' -o -iname 'Dockerfile.*' -o -iname '*.dockerfile' \) -print
+              exit 1
+            fi
+            echo "dockerfile=$df" >> "$GITHUB_OUTPUT"
+            echo "Dockerfile: $df"
+            echo "Context:    $CONTEXT"
+
+            # Image left at the pull default -> name it after the context folder
+            if [[ "$IMAGES_IN" == "$DEFAULT_IMAGE" ]]; then
+              IMAGES_IN="$(basename "$(cd "$CONTEXT" && pwd)"):latest"
+              echo "::notice::No image name given for build, using $IMAGES_IN"
+            fi
+          fi
+
+          # ---- Normalise image refs ----
           refs=()
           for ref in ${IMAGES_IN//,/ }; do
-            last="${ref##*/}"
-            if [[ "$last" != *:* && "$ref" != *@* ]]; then
-              ref="${ref}:latest"
+            if [[ "$ref" != *@* ]]; then
+              last="${ref##*/}"
+              if [[ "$last" == *:* ]]; then
+                tag="${last##*:}"; repo="${ref%:*}"
+              else
+                tag="latest"; repo="$ref"
+              fi
+              ref="${repo,,}:${tag}"   # repository names must be lowercase
             fi
             refs+=("$ref")
           done
@@ -72,6 +110,7 @@ jobs:
           printf '%s\n' "${refs[@]}" > "$RUNNER_TEMP/images.txt"
           echo "Images:"; cat "$RUNNER_TEMP/images.txt"
 
+          # ---- Branch name ----
           if [[ -n "$BRANCH_IN" ]]; then
             branch="$BRANCH_IN"
           elif [[ ${#refs[@]} -eq 1 ]]; then
@@ -91,12 +130,25 @@ jobs:
             echo "::error::Branch $BRANCH already exists on origin"; exit 1
           fi
 
+      # Optional: add DOCKERHUB_USERNAME / DOCKERHUB_TOKEN repo secrets to avoid
+      # Docker Hub pull rate limits (for pulls and for FROM lines in builds)
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Build image
         if: inputs.mode == 'build'
         env:
-          DOCKERFILE: ${{ inputs.dockerfile }}
-          CONTEXT: ${{ inputs.context }}
-        run: docker build -f "$DOCKERFILE" -t "$(head -n1 "$RUNNER_TEMP/images.txt")" "$CONTEXT"
+          DOCKERFILE: ${{ steps.list.outputs.dockerfile }}
+        run: |
+          set -euo pipefail
+          ref=$(head -n1 "$RUNNER_TEMP/images.txt")
+          echo "Building $ref from $DOCKERFILE (context: $CONTEXT)"
+          docker build --progress=plain -f "$DOCKERFILE" -t "$ref" "$CONTEXT"
+          docker image inspect "$ref" --format 'Built {{.Id}} ({{.Size}} bytes)'
 
       - name: Pull, save and split
         run: |
@@ -132,22 +184,39 @@ jobs:
         if: inputs.output != 'artifact'
         env:
           BRANCH: ${{ steps.list.outputs.branch }}
+          PUSH_LIMIT: "1073741824"   # ~1 GB per push, under GitHub's 2 GB cap
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          mkdir -p images
+
+          pending=0; batch=0
+          push_batch() {
+            git diff --cached --quiet && return 0
+            batch=$((batch+1))
+            git commit -q -m "$1 (batch $batch, $VOLUME_SIZE parts)"
+            git push -q origin "HEAD:refs/heads/$BRANCH"
+            pending=0
+          }
+
           for dir in "$RUNNER_TEMP/packed"/*/; do
             safe=$(basename "$dir")
             ref=$(head -n1 "$dir/RESTORE.txt" | sed 's/^Image: //')
-            rm -rf "images/$safe"
-            cp -r "$dir" "images/$safe"
-            git add "images/$safe"
-            git commit -m "Add docker image $ref (split 7z, $VOLUME_SIZE parts)"
+            mkdir -p "images/$safe"
+            for f in "$dir"/*; do
+              size=$(stat -c%s "$f")
+              if (( pending > 0 && pending + size > PUSH_LIMIT )); then
+                push_batch "Add docker image $ref"
+              fi
+              cp "$f" "images/$safe/"
+              git add "images/$safe/$(basename "$f")"
+              pending=$((pending + size))
+            done
           done
-          git push -u origin "$BRANCH"
-          echo "### Pushed to branch \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+          push_batch "Add docker images"
+
+          echo "### Pushed to branch \`$BRANCH\` ($batch pushes)" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/- /' "$RUNNER_TEMP/images.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
@@ -156,3 +225,4 @@ jobs:
         with:
           name: packed-images-${{ github.run_number }}
           path: ${{ runner.temp }}/packed
+          compression-level: 0
