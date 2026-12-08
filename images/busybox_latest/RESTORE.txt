@@ -1,0 +1,5 @@
+Image: busybox:latest
+
+To restore:
+  7z x busybox_latest.7z.001
+  docker load -i busybox_latest.tar

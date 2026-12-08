@@ -1,0 +1,5 @@
+Image: kubernetesui/dashboard-api:latest
+
+To restore:
+  7z x kubernetesui_dashboard-api_latest.7z.001
+  docker load -i kubernetesui_dashboard-api_latest.tar
