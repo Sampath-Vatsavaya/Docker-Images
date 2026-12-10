@@ -1,0 +1,5 @@
+Image: fincore_spark:1.0
+
+To restore:
+  7z x fincore_spark_1.0.7z.001
+  docker load -i fincore_spark_1.0.tar
