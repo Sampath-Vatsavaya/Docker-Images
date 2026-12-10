@@ -1,0 +1,19 @@
+# Spark runtime is provided by the base image; PySpark is pinned to match it.
+pyspark==4.1.4
+
+# Delta Lake 4.4.1 supports Spark 4.1.x.
+delta-spark==4.4.1
+
+# Data processing and forecasting
+numpy==2.1.3
+pandas==2.2.3
+pyarrow==18.1.0
+scikit-learn==1.6.1
+statsforecast==2.0.3
+
+# Python database / integration dependencies
+oracledb==2.5.1
+requests==2.32.3
+confluent-kafka==2.8.0
+PyYAML==6.0.2
+tenacity==9.0.0
